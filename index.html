@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Arcana — Suite compatibile con la 5ª edizione 2024</title>
-<script>window.BUILD_VERSION = "17/11/2026 · 20:50"; /* >>> AGGIORNARE A OGNI BUILD: data e ora di consegna (UTC+2) <<< */</script>
+<script>window.BUILD_VERSION = "29/11/2026 · 23:10"; /* >>> AGGIORNARE A OGNI BUILD: data e ora di consegna (UTC+2) <<< */</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Comfortaa:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 <style>
@@ -1863,46 +1863,130 @@ function updateSelectionBar(){
   bar.classList.toggle('visible',n>0);
   document.getElementById('sel-count-label').textContent=`${n} incantesim${n===1?'o':'i'} selezionat${n===1?'o':'i'}`;
 }
-function addSelectedSpells(){
+// ─── S119 — Patto del Tomo ────────────────────────────────────────────────────
+function fHasPactTome(){
+  const isWl=(C.classes||[]).some(c=>c&&c.cls==='warlock') || C.cls==='warlock';
+  return isWl && ((C.warlockInvocations||[]).includes('patto-tomo') || C.pactBoon==='patto-tomo' || C.pactBoon==='tomo');
+}
+// Ammissibilità per il Libro delle Ombre: trucchetto qualsiasi o 1° livello rituale,
+// da qualunque lista, non già preparato da altre fonti. '' = ammesso.
+function fTomeRuleCheck(id){
+  const s=SPELLS.find(x=>x.id===id); if(!s) return 'class';
+  if(typeof fSrdAllowed==='function' && !fSrdAllowed('spells', s.id)) return 'build';
+  if(!(s.livello===0 || (s.livello===1 && s.rituale))) return 'tome';
+  if((C.preparedSpells||[]).includes(id)) return 'dup';
+  const others=(typeof fGetAlwaysPrepared==='function'?fGetAlwaysPrepared():[])
+    .filter(e=>e.fonte!=='tome').map(e=>String(e.nome).toLowerCase());
+  if(others.includes(s.nome.toLowerCase())) return 'always';
+  return '';
+}
+
+// ─── S119 — Regole di preparazione (PHB 2024, cap.7 e descrizioni di classe) ───
+// Un incantesimo può essere preparato da una classe solo se:
+//  · appartiene alla LISTA di quella classe (Bardo Lv.10+ Segreti Magici: anche
+//    Chierico/Druido/Mago; Cavaliere Mistico/Mistificatore Arcano: lista del Mago);
+//  · è un trucchetto e la classe ne conosce (tabella Trucchetti > 0), oppure è di
+//    un livello per cui la classe possiede slot;
+//  · Mago: gli incantesimi livellati vengono dal LIBRO (se il libro è compilato);
+//  · non è già sempre preparato (non occupa né deve occupare un posto).
+// Ritorna '' se ammesso, altrimenti il motivo ('build'|'class'|'level'|'book'|'always'|'nocaster').
+function fPrepRuleCheck(id, clsId){
+  const s=SPELLS.find(x=>x.id===id); if(!s) return 'class';
+  if(typeof fSrdAllowed==='function' && !fSrdAllowed('spells', s.id)) return 'build';
+  const lv=(typeof fClassLevel==='function' ? fClassLevel(clsId) : 0) || (clsId===C.cls ? C.level : 0) || 0;
+  const sub=((C.classes||[]).find(c=>c.cls===clsId)||{}).subclass || (clsId===C.cls ? C.subclass : null);
+  if(!lv || !fIsSpellcastingClass(clsId, sub)) return 'nocaster';
+  // Sempre preparati (sottoclasse, specie, talenti, Tomo…): anche se fuori lista
+  // (es. palla di fuoco del Dominio della Luce) sono già disponibili e non vanno
+  // riprenotati. Controllo PRIMA della lista, così il motivo mostrato è corretto.
+  const always=(typeof fGetAlwaysPrepared==='function' ? fGetAlwaysPrepared() : []).map(e=>String(e.nome).toLowerCase());
+  if(always.includes(s.nome.toLowerCase())) return 'always';
+  const isThirdW=(typeof fThirdCasterUsesWizardList==='function') && fThirdCasterUsesWizardList(clsId, sub);
+  if(isThirdW && Math.floor(lv/3)<=0) return 'nocaster';
+  // Lista di classe
+  const clsData=CLASSES.find(c=>c.id===clsId)||{};
+  const names=isThirdW ? ['mago','wizard'] : [String(clsData.it||'').toLowerCase(), String(clsData.en||'').toLowerCase()];
+  if(clsId==='bard' && lv>=10) names.push('chierico','cleric','druido','druid','mago','wizard');
+  const onList=(s.classi||[]).some(cl=>{ const c=String(cl).toLowerCase(); return names.includes(c) || (!isThirdW && c.includes(clsId.toLowerCase())); });
+  if(!onList) return 'class';
+  if(s.livello===0){
+    if((fClassMaxCantrips(clsId, lv)||0)<=0 && !isThirdW) return 'level';
+  } else {
+    const maxLv=isThirdW
+      ? (typeof fThirdCasterMaxSpellLevel==='function' ? fThirdCasterMaxSpellLevel(lv) : 1)
+      : ((typeof fMaxSpellLevel==='function') ? fMaxSpellLevel(clsId, lv) : 9);
+    if(!(maxLv>0) || s.livello>maxLv) return 'level';
+    if(clsId==='wizard' && C.spellbookSpells && C.spellbookSpells.length && typeof fSpellbookIds==='function'
+       && !fSpellbookIds().has(s.id)) return 'book';
+  }
+  return '';
+}
+// Classi incantatrici del personaggio, primaria per prima.
+function fPrepCasterClasses(){
+  const list=(C.classes&&C.classes.length ? C.classes : [{cls:C.cls, level:C.level, subclass:C.subclass}])
+    .filter(c=>c && fIsSpellcastingClass(c.cls, c.subclass));
+  list.sort((a,b)=>(a.cls===C.cls?-1:0)-(b.cls===C.cls?-1:0));
+  return list.map(c=>c.cls);
+}
+// Prova a preparare un incantesimo per la prima classe candidata che lo ammette
+// e ha posto libero. Ritorna {ok:true} oppure {ok:false, why}.
+function fTryPrepareSpell(id, candidates){
   if(!C.preparedSpells) C.preparedSpells=[];
   if(!C.spellSource) C.spellSource={};
-  // MULTICLASSE: la classe di preparazione attiva nel picker (default: primaria).
-  const selCls = C._spellPickerCls || C.cls;
-  const selLv  = (typeof fClassLevel==='function' ? fClassLevel(selCls) : 0) || C.level || 1;
-  const selSub = ((C.classes||[]).find(c=>c.cls===selCls)||{}).subclass;
-  let added=0, blocked=0;
+  if(C.preparedSpells.includes(id)) return {ok:false, why:'dup'};
+  const spell=SPELLS.find(s=>s.id===id); if(!spell) return {ok:false, why:'class'};
+  const isCtip=spell.livello===0;
+  let why=candidates.length ? 'class' : 'nocaster';
+  for(const cls of candidates){
+    const r=fPrepRuleCheck(id, cls);
+    if(r){ if(why==='class'||r==='always') why=r; continue; }
+    const lv=(typeof fClassLevel==='function' ? fClassLevel(cls) : 0) || C.level || 1;
+    const sub=((C.classes||[]).find(c=>c.cls===cls)||{}).subclass || (cls===C.cls ? C.subclass : null);
+    const cur=fCountPreparedForClass(cls, isCtip);
+    const max=isCtip ? fClassMaxCantrips(cls, lv) : fClassMaxSpells(cls, lv, sub);
+    if(max>0 && cur>=max){ why='full'; continue; }
+    C.preparedSpells.push(id); C.spellSource[id]=cls;
+    return {ok:true};
+  }
+  return {ok:false, why:why};
+}
+function fPrepWhyText(why){
+  return ({
+    full:   ft('limite preparati raggiunto','prepared limit reached'),
+    class:  ft('non nella lista della classe','not on the class list'),
+    level:  ft('livello non accessibile','level not available'),
+    book:   ft('non nel libro degli incantesimi','not in the spellbook'),
+    always: ft('già sempre preparato','already always prepared'),
+    nocaster: ft('nessuna classe incantatrice','no spellcasting class'),
+    tome:   ft('solo trucchetti o rituali di 1° livello','only cantrips or 1st-level rituals'),
+    build:  ft('non disponibile','not available'),
+    dup:    ft('già preparato','already prepared')
+  })[why] || why;
+}
+// fromPicker=true: chiamata dal picker della scheda (classe = quella del selettore).
+// Altrimenti (barra di selezione del Grimorio): la classe si sceglie da sola tra
+// quelle incantatrici del personaggio, primaria per prima.
+function addSelectedSpells(fromPicker){
+  const candidates = fromPicker ? [C._spellPickerCls || C.cls] : fPrepCasterClasses();
+  let added=0; const skipped={};
   state.selected.forEach(id=>{
-    if(!C.preparedSpells.includes(id)){
-      const spell=SPELLS.find(s=>s.id===id);
-      const isCtip=spell?.livello===0;
-      // Conteggio e limite PER LA CLASSE selezionata (SRD: preparazione per classe).
-      const cur=(typeof fCountPreparedForClass==='function') ? fCountPreparedForClass(selCls,isCtip)
-              : C.preparedSpells.filter(sid=>{const s=SPELLS.find(x=>x.id===sid);return isCtip?s?.livello===0:s?.livello>0;}).length;
-      const max=isCtip
-        ? (typeof fClassMaxCantrips==='function' ? fClassMaxCantrips(selCls,selLv) : fGetMaxCantrips())
-        : (typeof fClassMaxSpells==='function' ? fClassMaxSpells(selCls,selLv,selSub) : fGetMaxSpells());
-      if(max>0&&cur>=max){ blocked++; return; }
-      C.preparedSpells.push(id); C.spellSource[id]=selCls; added++;
-    }
+    const r=fTryPrepareSpell(id, candidates);
+    if(r.ok) added++; else if(r.why!=='dup') skipped[r.why]=(skipped[r.why]||0)+1;
   });
   state.selected.clear();
   renderTable();
   if(added) showToast(`✦ ${added} incantesim${added===1?'o':'i'} aggiunt${added===1?'o':'i'}`);
-  if(blocked) showToast(`⚠ ${blocked} ${blocked===1?'incantesimo non aggiunto':'incantesimi non aggiunti'}: limite preparati raggiunto`);
-}
-function toggleSpellInChar(id){
-  const target = C._spellPickerTarget || 'known';
-  const arr = target === 'known' ? (C.knownSpells||(C.knownSpells=[])) : (C.preparedSpells||(C.preparedSpells=[]));
-  const maxAllowed = target === 'known' ? fMaxKnown() : fMaxPreparedCount();
-  if(!arr.includes(id)){
-    if(maxAllowed > 0 && arr.length >= maxAllowed){
-      showToast(ft(`Limite raggiunto (${maxAllowed})`,`Limit reached (${maxAllowed})`));
-      return;
-    }
-    arr.push(id);
-    renderTable();
-    showToast('✦ ' + ft('Incantesimo aggiunto','Spell added'));
+  const sk=Object.keys(skipped);
+  if(sk.length){
+    const n=sk.reduce((a,k)=>a+skipped[k],0);
+    showToast(`⚠ ${n} ${n===1?ft('incantesimo non aggiunto','spell not added'):ft('incantesimi non aggiunti','spells not added')}: ${sk.map(fPrepWhyText).join(' · ')}`);
   }
+}
+// «Aggiungi alla scheda» dal dettaglio del Grimorio: stesse regole della barra.
+function toggleSpellInChar(id){
+  const r=fTryPrepareSpell(id, fPrepCasterClasses());
+  if(r.ok){ renderTable(); showToast('✦ ' + ft('Incantesimo aggiunto','Spell added')); }
+  else if(r.why!=='dup') showToast('⚠ ' + fPrepWhyText(r.why));
 }
 
 // ═══════════════════════════════════════════════════════
@@ -6269,6 +6353,7 @@ let C={
   expertiseSkills2:[], // maestria extra a livelli superiori (Bardo Lv.9, Ladro Lv.6)
   subclassSkills:[], // abilità da sottoclasse (Bardo Sapienza +3, ecc.)
   bardDiscoveries:[], // Bardo Sapienza Lv.6: Scoperte Magiche (max 2, sempre preparati)
+  tomeSpells:[],      // Warlock, Patto del Tomo: 3 trucchetti + 2 rituali di 1° da qualunque lista (sempre preparati)
   wizardScholarSkill:null, // Mago Studioso Lv.2: maestria in 1 abilità specifica
   wizardSpellMastery1:null, // Mago Maestria negli Incantesimi Lv.18: incantesimo 1° liv (a volontà)
   wizardSpellMastery2:null, // Mago Maestria negli Incantesimi Lv.18: incantesimo 2° liv (a volontà)
@@ -7114,7 +7199,7 @@ function nuovoPersonaggio(){
     statMethod:"standardarray",pointsLeft:27,
     level:1,feats:[],featNotes:"",humanFeat:null,
     trait:"",ideal:"",bond:"",flaw:"",backstory:"",equipNotes:"",
-    spells:[],classSkills:[],speciesSkills:[],preparedSpells:[],spellSource:{},weaponMasteries:[],expertiseSkills:[],expertiseSkills2:[],subclassSkills:[],bardDiscoveries:[],wizardScholarSkill:null,wizardSpellMastery1:null,wizardSpellMastery2:null,wizardSignatureSpells:[],monkMercyTool:false,warPriestUsed:0,featChoices:{},featSkills:[],featTools:[],bgSkillReplacements:{},spSkillReplacements:{},
+    spells:[],classSkills:[],speciesSkills:[],preparedSpells:[],spellSource:{},weaponMasteries:[],expertiseSkills:[],expertiseSkills2:[],subclassSkills:[],bardDiscoveries:[],tomeSpells:[],wizardScholarSkill:null,wizardSpellMastery1:null,wizardSpellMastery2:null,wizardSignatureSpells:[],monkMercyTool:false,warPriestUsed:0,featChoices:{},featSkills:[],featTools:[],bgSkillReplacements:{},spSkillReplacements:{},
     languages:[],
     _spellTab:'always',
     // ── Warlock specifici ────────────────────────────────────────────────
@@ -8979,7 +9064,7 @@ function fBuildPrintSheet(){
   }).join('');
   // Incantesimi SEMPRE PREPARATI da specie/talenti/sottoclasse/stile (non tra i preparati manuali)
   const _prepSet=new Set(allIds);
-  const _srcLbl={species:fpick('specie','species','especie','espèce'),feat:fpick('talento','feat','dote','don'),subclass:fpick('sottocl.','subcl.','subcl.','sous-cl.'),style:fpick('stile','style','estilo','style')};
+  const _srcLbl={tome:fpick('tomo','tome','grimorio','tome','Buch'),species:fpick('specie','species','especie','espèce'),feat:fpick('talento','feat','dote','don'),subclass:fpick('sottocl.','subcl.','subcl.','sous-cl.'),style:fpick('stile','style','estilo','style')};
   const alwaysList=(typeof fGetAlwaysPrepared==='function'?fGetAlwaysPrepared():[])
     .map(e=>{ const s=SPELLS.find(x=>x.nome.toLowerCase()===e.nome.toLowerCase()); return s?{s:s,fonte:e.fonte}:null; })
     .filter(e=>e && !_prepSet.has(e.s.id));
@@ -12452,6 +12537,16 @@ function fGetAlwaysPrepared(){
   }
   // Parole della Creazione (Lv.20) è ora in ALWAYS_PREPARED_CLASS.bard
 
+  // Warlock — Patto del Tomo (PHB 2024, Suppliche occulte): 3 trucchetti e 2 incantesimi
+  // di 1° livello con descrittore rituale, da QUALUNQUE lista; considerati preparati
+  // e validi come incantesimi da warlock (non occupano posti della preparazione).
+  if(fHasPactTome() && Array.isArray(C.tomeSpells)){
+    C.tomeSpells.forEach(id=>{
+      const sp=SPELLS.find(s=>s.id===id);
+      if(sp) result.push({nome:sp.nome, fonte:'tome'});
+    });
+  }
+
   // Incantesimi concessi dai talenti (Iniziato alla Magia, Incantatore Rituale, Contaminazione)
   // — sempre preparati. Salta quelli già presenti tra i preparati per evitare doppioni.
   const _prep = new Set(C.preparedSpells || []);
@@ -12603,6 +12698,11 @@ function fOpenSpellPicker(){
     document.body.appendChild(modal);
   }
   _spSearch = '';
+  // FIX S118: il picker parte SEMPRE senza selezioni. state.selected è condiviso
+  // con il Grimorio: una spunta lasciata lì restava "invisibile" nel picker,
+  // occupava il posto libero (cap rigido di fSpToggle → «Limite raggiunto») e
+  // con «Aggiungi» finiva tra i preparati pur non essendo della lista di classe.
+  if(typeof state!=='undefined' && state.selected) state.selected.clear();
   fRenderSpellPicker();
   modal.classList.add('show');
 }
@@ -12700,6 +12800,9 @@ function fRenderSpellPicker(){
       // Collegio della Sapienza — Scoperte Magiche (Lv.6): chierico + druido + mago (no bardo)
       const discClasses = ['Chierico','Druido','Mago','Cleric','Druid','Wizard'];
       if(!s.classi || !s.classi.some(c=>discClasses.some(sc=>c.toLowerCase()===sc.toLowerCase()))) return false;
+    } else if(srcMode === 'tome'){
+      // Patto del Tomo: qualunque lista; incantesimi solo di 1° livello con rituale
+      if(!isCtrip && !(s.livello===1 && s.rituale)) return false;
     } else if(srcMode === 'spellbook'){
       if(!s.classi || !s.classi.some(c=>c.toLowerCase().includes('mago')||c.toLowerCase().includes('wizard'))) return false;
     } else if(srcMode === 'wizardprepare'){
@@ -12742,6 +12845,9 @@ function fRenderSpellPicker(){
     ))).map(s => s.livello)
   )].sort((a,b)=>a-b);
 
+  // Patto del Tomo: solo il 1° livello tra gli incantesimi livellati
+  if(srcMode==='tome' && !isCtrip){ levels.splice(0, levels.length, 1); }
+
   // Conta selezionati
   const selCount = state.selected.size;
 
@@ -12770,7 +12876,7 @@ function fRenderSpellPicker(){
   // modalità a pool libero (libro, scoperte, segreti) NON lo applicano.
   _spCapMax = limMax; _spCapCur = limCur;
   _spCapEnforce = (limMax>0) && (srcMode==='class' || srcMode==='wizardprepare');
-  const limLabel = limMax>0
+  const limLabel = (limMax>0 && srcMode!=='tome')
     ? `<div style="font-size:10px;${limFull?'color:#e0a04a':'color:var(--gold2)'};background:rgba(200,164,90,.08);border:1px solid ${limFull?'rgba(224,160,74,.5)':'rgba(200,164,90,.3)'};border-radius:3px;padding:5px 8px;margin-bottom:8px;font-family:'Comfortaa',sans-serif">${isCtrip?ft('Trucchetti','Cantrips'):ft('Incantesimi preparati','Prepared spells')}: <strong>${limCur}</strong> / ${limMax}${limFull?` — ${ft('limite raggiunto','limit reached')}`:''}</div>`
     : '';
 
@@ -12804,7 +12910,7 @@ function fRenderSpellPicker(){
             const isAdded = isManuallyAdded || isAlwaysPrep;
             const isSel = state.selected.has(s.id);
             const fonte = alwaysPreparedMap[s.nome.toLowerCase()];
-            const fonteText = fonte==='subclass'?(ft('Sottoclasse','Subclass')):fonte==='species'?(ft('Specie','Species')):ft('Auto','Auto');
+            const fonteText = fonte==='tome'?ft('Tomo','Tome'):fonte==='subclass'?(ft('Sottoclasse','Subclass')):fonte==='species'?(ft('Specie','Species')):ft('Auto','Auto');
             const fonteBadge = isAlwaysPrep
               ? `<span style="font-size:9px;color:var(--gold2);letter-spacing:.08em;margin-left:6px;font-family:'Comfortaa',sans-serif;background:rgba(200,164,90,.15);padding:2px 6px;border-radius:3px;border:1px solid var(--gold2)" title="${ft('Sempre preparato gratuitamente','Always prepared free of charge')}">★ ${fonteText.toUpperCase()}</span>`
               : isManuallyAdded ? `<span style="font-size:9px;color:#5a8a5a;letter-spacing:.08em;margin-left:6px;font-family:'Comfortaa',sans-serif;background:rgba(90,138,90,.15);padding:2px 6px;border-radius:3px;border:1px solid #5a8a5a" title="${ft('Già preparato','Already prepared')}">✓ ${ft('PREP.','PREP')}</span>` : '';
@@ -12828,6 +12934,8 @@ function fRenderSpellPicker(){
     ? `<div style="font-size:10px;color:var(--gold2);background:rgba(200,164,90,.08);border:1px solid rgba(200,164,90,.3);border-radius:3px;padding:5px 8px;margin-bottom:8px">\uD83D\uDCDA Segreti Magici \u2014 lista Bardo + Chierico + Druido + Mago</div>`
     : srcMode==='discoveries'
     ? `<div style="font-size:10px;color:var(--gold2);background:rgba(200,164,90,.08);border:1px solid rgba(200,164,90,.3);border-radius:3px;padding:5px 8px;margin-bottom:8px">\uD83D\uDCDA Scoperte Magiche (Sapienza) \u2014 lista Chierico + Druido + Mago</div>`
+    : srcMode==='tome'
+    ? `<div style="font-size:10px;color:var(--gold2);background:rgba(200,164,90,.08);border:1px solid rgba(200,164,90,.3);border-radius:3px;padding:5px 8px;margin-bottom:8px">\uD83D\uDCD5 ${isCtrip?ft('Patto del Tomo \u2014 trucchetti da qualunque lista (max 3)','Pact of the Tome \u2014 cantrips from any list (max 3)'):ft('Patto del Tomo \u2014 rituali di 1\u00b0 livello da qualunque lista (max 2)','Pact of the Tome \u2014 1st-level rituals from any list (max 2)')}</div>`
     : srcMode==='spellbook'
     ? `<div style="font-size:10px;color:#3498db;background:rgba(52,152,219,.08);border:1px solid rgba(52,152,219,.3);border-radius:3px;padding:5px 8px;margin-bottom:8px">\uD83D\uDCD6 Aggiungi al Libro degli Incantesimi (nessun limite)</div>`
     : srcMode==='wizardprepare'
@@ -12923,6 +13031,27 @@ function fSpToggle(id){
 function fSpAdd(){
   const mode = typeof _spSourceMode !== 'undefined' ? _spSourceMode : 'class';
 
+  if(mode === 'tome'){
+    if(!Array.isArray(C.tomeSpells)) C.tomeSpells = [];
+    let added = 0; const skipped = {};
+    state.selected.forEach(function(id){
+      const sp = SPELLS.find(function(s){ return s.id === id; }); if(!sp) return;
+      const why = fTomeRuleCheck(id);
+      if(why){ if(why!=='dup') skipped[why]=(skipped[why]||0)+1; return; }
+      const nC = C.tomeSpells.filter(function(t){ const x=SPELLS.find(function(s){return s.id===t;}); return x && x.livello===0; }).length;
+      const nR = C.tomeSpells.length - nC;
+      if(sp.livello===0 ? nC>=3 : nR>=2){ skipped.full=(skipped.full||0)+1; return; }
+      if(!C.tomeSpells.includes(id)){ C.tomeSpells.push(id); added++; }
+    });
+    state.selected.clear();
+    if(added) showToast('📕 ' + added + ' ' + ft(added===1?'incantesimo aggiunto al Libro delle Ombre':'incantesimi aggiunti al Libro delle Ombre', added===1?'spell added to the Book of Shadows':'spells added to the Book of Shadows'));
+    const sk=Object.keys(skipped);
+    if(sk.length) showToast('⚠ ' + sk.map(fPrepWhyText).join(' · '));
+    fCloseSpellPicker();
+    re();
+    return;
+  }
+
   if(mode === 'discoveries'){
     // Collegio della Sapienza — Scoperte Magiche (Lv.6): max 2 incantesimi sempre preparati
     if(!C.bardDiscoveries) C.bardDiscoveries = [];
@@ -12958,7 +13087,7 @@ function fSpAdd(){
     if(typeof fSanitizeWizardSpellFeatures==='function') fSanitizeWizardSpellFeatures();
   } else {
     // Aggiunge ai preparati/conosciuti normali (wizardprepare, class, secrets)
-    addSelectedSpells();
+    addSelectedSpells(true);
   }
 
   fCloseSpellPicker();
@@ -13037,6 +13166,13 @@ function fOpenSpellPickerDiscoveries(){
   _spSourceMode = 'discoveries';
   C._spellPickerTarget = 'discoveries';
   _spActiveLevel = 'tutti';
+  _spSchool = 'tutte';
+  fOpenSpellPicker();
+}
+function fOpenSpellPickerTome(kind){
+  _spSourceMode = 'tome';
+  C._spellPickerTarget = kind==='cantrip' ? 'cantrip' : 'spell';
+  _spActiveLevel = kind==='cantrip' ? '0' : '1';
   _spSchool = 'tutte';
   fOpenSpellPicker();
 }
@@ -13966,6 +14102,20 @@ function fRSpellsSection(){
     </span>
   </div>` : '';
 
+  // ── Patto del Tomo (warlock) ─────────────────────────────────────────────
+  const _tomeIds = (fHasPactTome() && Array.isArray(C.tomeSpells)) ? C.tomeSpells : [];
+  const _tomeC = _tomeIds.filter(id=>{const x=SPELLS.find(s=>s.id===id);return x&&x.livello===0;}).length;
+  const _tomeR = _tomeIds.length - _tomeC;
+  const _tomeBtn = (fn,lbl,full)=>`<button onclick="${fn}" ${full?'disabled':''} style="background:rgba(200,164,90,.15);border:1px solid rgba(200,164,90,.4);border-radius:3px;color:var(--gold);font-size:11px;padding:4px 10px;cursor:${full?'not-allowed':'pointer'};opacity:${full?.45:1}">+ ${lbl}</button>`;
+  const pactTomeBar = fHasPactTome() ? `<div style="margin:8px 0;padding:7px 10px;background:rgba(200,164,90,.06);border:1px solid rgba(200,164,90,.25);border-radius:3px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">
+    <span style="font-size:11px;color:var(--gold2)">📕 ${ft('Patto del Tomo','Pact of the Tome')} — ${ft('trucchetti','cantrips')} <strong style="color:var(--gold)">${_tomeC}/3</strong> · ${ft('rituali','rituals')} <strong style="color:var(--gold)">${_tomeR}/2</strong> ${ft('sempre preparati','always prepared')}</span>
+    <span style="display:flex;gap:5px">
+      ${_tomeBtn("fOpenSpellPickerTome('cantrip')", ft('Trucchetto','Cantrip'), _tomeC>=3)}
+      ${_tomeBtn("fOpenSpellPickerTome('ritual')", ft('Rituale','Ritual'), _tomeR>=2)}
+      ${_tomeIds.length>0?`<button onclick="C.tomeSpells=[];re()" style="background:none;border:1px solid rgba(200,164,90,.25);border-radius:3px;color:var(--vdim);font-size:11px;padding:4px 8px;cursor:pointer" title="${ft('Azzera','Reset')}">↩</button>`:''}
+    </span>
+  </div>` : '';
+
   return `<div class="box">
     <div class="box-title">✨ ${ft('Incantesimi','Spells')}</div>
     ${(function(){var w=(typeof fArmorComplianceCheck==='function')?fArmorComplianceCheck():null;if(!w||!w.noSpellcasting)return '';var msg=ft('Non puoi lanciare incantesimi: indossi un\u2019armatura senza competenza (PHB 2024, pag. 219). Togli l\u2019armatura o ottieni la competenza per lanciare.','You cannot cast spells: you are wearing armor without proficiency (PHB 2024, p. 219). Remove the armor or gain proficiency to cast.');return '<div style="margin:6px 0 10px;padding:8px 10px;border-radius:6px;font-size:11px;line-height:1.45;background:#3a1212;border:1px solid #a33;color:#ffb3b3">\u26A0\uFE0F '+msg+'</div>';})()}
@@ -13976,6 +14126,7 @@ function fRSpellsSection(){
     ${fRWarlockBlock()}
     ${bardSecretsBar}
     ${bardDiscoveriesBar}
+    ${pactTomeBar}
     ${bookSection}
     <div style="margin-top:${bookSection?'4px':'14px'};padding-top:12px;border-top:1px solid var(--border)">
       ${cantripSection}
@@ -14818,7 +14969,7 @@ function fSelCl(id){
   C.cls=id; C.subclass=null; C.classSkills=[];
   C.preparedSpells=[]; C.spellSource={}; C._spellTab='always';
   C.weaponMasteries=[]; C.expertiseSkills=[];
-  C.bardDiscoveries=[];
+  C.bardDiscoveries=[]; C.tomeSpells=[];
   // MULTICLASSE: la guidata edita la classe primaria → rifletti su C.classes[0]
   fEnsureClasses();
   C.classes[0]={cls:id, level:C.classes[0]?.level||C.level||1, subclass:null};
